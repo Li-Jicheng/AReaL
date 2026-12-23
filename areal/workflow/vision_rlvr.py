@@ -12,6 +12,7 @@ from areal.api import AsyncRewardWrapper, InferenceEngine, ModelRequest, ModelRe
 from areal.api.cli_args import GenerationHyperparameters
 from areal.utils import logging, stats_tracker
 from areal.utils.dynamic_import import import_from_string
+from areal.utils.hf_utils import load_hf_processor_and_tokenizer
 from areal.utils.image import image2base64
 from areal.utils.perf_tracer import (
     atrace_session_phase,
@@ -39,7 +40,10 @@ class VisionRLVRWorkflow(RLVRWorkflow):
             enable_thinking,
         )
         if isinstance(processor, str):
-            processor = AutoProcessor.from_pretrained(processor)
+            path = processor
+            processor, _ = load_hf_processor_and_tokenizer(path)
+            if processor is None:
+                raise ValueError(f"Vision rollout requires a processor at {path}")
         self.processor = processor
 
     @staticmethod
