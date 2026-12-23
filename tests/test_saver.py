@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -132,3 +133,50 @@ def test_save_applies_frequency_once_per_step_for_all_models(
 
     assert _saved_global_steps(actor) == expected_steps
     assert _saved_global_steps(critic) == expected_steps
+
+
+@pytest.mark.parametrize("rl", [False, True], ids=["sft", "rl-actor-critic"])
+def test_trainer_writes_hf_assets_after_weight_export(tmp_path, rl, monkeypatch):
+    from areal.trainer.rl_trainer import PPOTrainer
+    from areal.trainer.sft_trainer import SFTTrainer
+    from areal.utils.environ import envs
+
+    monkeypatch.setattr(envs.AREAL_SPMD_MODE, "get", lambda: False)
+
+    class Asset:
+        def __init__(self, name):
+            self.name = name
+
+        def save_pretrained(self, path):
+            assert (Path(path) / "weights").exists()
+            with (Path(path) / self.name).open("x") as f:
+                f.write("trainer")
+
+    def export(meta):
+        assert meta.processor is None and meta.tokenizer is None
+        (Path(meta.path) / "weights").touch()
+
+    trainer = object.__new__(PPOTrainer if rl else SFTTrainer)
+    trainer.saver = _make_saver(tmp_path)
+    trainer.actor = Mock(cpu_group=None)
+    trainer.actor.config = SimpleNamespace(path=None)
+    trainer.actor.save.side_effect = export
+    trainer.critic = trainer.actor if rl else None
+    trainer.tokenizer = Asset("tokenizer")
+    trainer.processor = Asset("processor")
+    trainer._save_hf(0, 0, 0)
+    paths = [Path(call.args[0].path) for call in trainer.actor.save.call_args_list]
+    assert [p.parent.name for p in paths] == (
+        ["default", "critic"] if rl else ["default"]
+    )
+    for path in paths:
+        assert (path / "tokenizer").read_text() == "trainer"
+        assert (path / "processor").read_text() == "trainer"
+
+
+def test_spmd_keeps_hf_assets_on_rank_zero_save_path(tmp_path, monkeypatch):
+    monkeypatch.setattr("areal.utils.saver.is_single_controller", lambda: False)
+    engine, processor = Mock(), Mock()
+    Saver.save_hf(engine, str(tmp_path), None, processor)
+    assert engine.save.call_args.args[0].processor is processor
+    processor.save_pretrained.assert_not_called()

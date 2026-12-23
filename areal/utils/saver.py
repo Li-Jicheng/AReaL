@@ -15,6 +15,7 @@ from areal.api.cli_args import SaverConfig
 from areal.infra import TrainController
 from areal.utils import timeutil
 from areal.utils.async_checkpoint import AsyncCheckpointManager, AsyncMode
+from areal.utils.environ import is_single_controller
 from areal.utils.logging import getLogger
 
 logger = getLogger("Saver")
@@ -170,15 +171,35 @@ class Saver:
                         "engine model path is not a local directory: %s",
                         configured_model_path,
                     )
-            meta = SaveLoadMeta(
-                path=path,
-                weight_format="hf",
-                with_optim=False,
-                tokenizer=tokenizer,
-                processor=processor,
-                base_model_path=base_model_path,
-            )
-            engine.save(meta)
+            self.save_hf(engine, path, tokenizer, processor, base_model_path)
+
+    @staticmethod
+    def save_hf(
+        engine: TrainEngine | TrainController,
+        path: str,
+        tokenizer: PreTrainedTokenizerFast | None,
+        processor: AutoProcessor | None,
+        base_model_path: str | None = None,
+    ) -> None:
+        """Synchronously export weights and preprocessing assets to a shared path."""
+        # In single-controller mode only the trainer needs the live HF objects.
+        # SPMD engines already handle rank-zero writes and synchronization locally.
+        trainer_writes = is_single_controller()
+        meta = SaveLoadMeta(
+            path=path,
+            weight_format="hf",
+            with_optim=False,
+            tokenizer=None if trainer_writes else tokenizer,
+            processor=None if trainer_writes else processor,
+            base_model_path=base_model_path,
+        )
+        engine.save(meta)
+        if trainer_writes:
+            # Write last so exported defaults cannot overwrite runtime changes.
+            if tokenizer is not None:
+                tokenizer.save_pretrained(path)
+            if processor is not None:
+                processor.save_pretrained(path)
 
     def _should_save(self, step: int, global_step: int) -> bool:
         if self._last_freq_check is not None:
