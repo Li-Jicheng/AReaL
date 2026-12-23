@@ -105,6 +105,7 @@ from areal.engine.megatron_utils.megatron import (
     remove_padding,
 )
 from areal.engine.megatron_utils.megatron_lora import get_vllm_lora_target_modules
+from areal.engine.megatron_utils.optimizer_chain import iter_megatron_optimizer_leaves
 from areal.engine.megatron_utils.packed_context_parallel import (
     _VLM_FORWARD_KEYS,
     _is_multi_modal_payload_key,
@@ -3052,7 +3053,14 @@ class MegatronEngine(TrainEngine):
             use_distributed_optimizer=use_distributed_optimizer,
             params_dtype=self.dtype,
             clip_grad=self.optimizer_config.gradient_clipping,
-            fp8_recipe=(self.fp8_config.recipe if self.enable_fp8 else None),
+            # MCore uses this optimizer field to select FP8 parameter storage
+            # and allocate GPU master shards. Compute-only FP8 leaves staged
+            # AdamW owning the FP32 master and receiving BF16 shard gradients.
+            fp8_recipe=(
+                self.fp8_config.recipe
+                if self.enable_fp8 and (not staged or self.fp8_config.param)
+                else None
+            ),
             overlap_param_gather_with_optimizer_step=(
                 self.mcore_config.overlap_param_gather_with_optimizer_step
             ),
@@ -3066,16 +3074,8 @@ class MegatronEngine(TrainEngine):
                 if staged_adamw_config is not None
                 else getattr(torch, self.mcore_config.main_params_dtype)
             ),
-            exp_avg_dtype=(
-                torch.float32
-                if staged_adamw_config is not None
-                else getattr(torch, self.mcore_config.exp_avg_dtype)
-            ),
-            exp_avg_sq_dtype=(
-                torch.float32
-                if staged_adamw_config is not None
-                else getattr(torch, self.mcore_config.exp_avg_sq_dtype)
-            ),
+            exp_avg_dtype=getattr(torch, self.mcore_config.exp_avg_dtype),
+            exp_avg_sq_dtype=getattr(torch, self.mcore_config.exp_avg_sq_dtype),
         )
 
         optimizer_kwargs = {}
@@ -3098,6 +3098,13 @@ class MegatronEngine(TrainEngine):
             self.optimizer = get_megatron_optimizer_with_gpu_staged_adamw(
                 mcore_opt_config, self.model, staged_adamw_config, **optimizer_kwargs
             )
+
+            # Check local checkpoint layout before an expensive rollout.
+            for leaf in iter_megatron_optimizer_leaves(self.optimizer):
+                if getattr(leaf, "is_stub_optimizer", False) or leaf.optimizer is None:
+                    continue
+                leaf.sharded_param_state_dp_reshardable({})
+
         if mcore_opt_config.optimizer_cpu_offload:
             from areal.engine.megatron_utils.hybrid_optimizer import (
                 install_hybrid_optimizer_checkpoint_compat,

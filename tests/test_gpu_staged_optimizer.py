@@ -17,6 +17,7 @@ from areal.engine.megatron_utils.gpu_staged_optimizer import (
     GPUStagedAdamW,
     GPUStagedAdamWConfig,
     SlotStateMachine,
+    _align_staged_param_indices,
     _resolve_adamw_update_backend,
     bind_gpu_staged_adamw,
     get_megatron_optimizer_with_gpu_staged_adamw,
@@ -41,6 +42,7 @@ def test_auto_backend_balances_foreach_speed_and_fused_memory() -> None:
     assert _resolve_adamw_update_backend(config, 32) == "foreach"
 
 
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for pinned allocation")
 def test_cpu_slabs_are_contiguous_pinned_and_zero_initialized() -> None:
     """Each state kind occupies one flat pinned allocation."""
     slabs = AdamWCPUSlabs.allocate(37)
@@ -130,7 +132,8 @@ def test_bind_builds_cpu_state_views_and_bounded_units() -> None:
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for staged AdamW")
-def test_multiple_steps_match_fp32_master_adamw() -> None:
+@pytest.mark.parametrize("moment_dtype", [torch.float32, torch.bfloat16])
+def test_multiple_steps_match_fp32_master_adamw(moment_dtype) -> None:
     """DP=1 shard updates match ordinary FP32-master AdamW over many steps."""
     torch.manual_seed(1234)
     initial = torch.randn(41, device="cuda", dtype=torch.bfloat16)
@@ -143,7 +146,11 @@ def test_multiple_steps_match_fp32_master_adamw() -> None:
         "weight_decay": 0.07,
     }
     staged = GPUStagedAdamW(
-        [staged_param], staged_config=_tiny_config(bucket_numel=9), **kwargs
+        [staged_param],
+        staged_config=_tiny_config(bucket_numel=9),
+        exp_avg_dtype=moment_dtype,
+        exp_avg_sq_dtype=moment_dtype,
+        **kwargs,
     )
     staged.bind_owned_params(staged.param_groups)
     baseline = torch.optim.AdamW([baseline_param], **kwargs)
@@ -158,15 +165,20 @@ def test_multiple_steps_match_fp32_master_adamw() -> None:
 
         state = staged.state[staged_param]
         baseline_state = baseline.state[baseline_param]
+        for name in ("exp_avg", "exp_avg_sq"):
+            baseline_state[name].copy_(baseline_state[name].to(moment_dtype))
         torch.testing.assert_close(
             state["master_param"], baseline_param.detach().cpu(), rtol=2e-6, atol=2e-6
         )
         torch.testing.assert_close(
-            state["exp_avg"], baseline_state["exp_avg"].cpu(), rtol=2e-6, atol=2e-6
+            state["exp_avg"],
+            baseline_state["exp_avg"].to(moment_dtype).cpu(),
+            rtol=2e-6,
+            atol=2e-6,
         )
         torch.testing.assert_close(
             state["exp_avg_sq"],
-            baseline_state["exp_avg_sq"].cpu(),
+            baseline_state["exp_avg_sq"].to(moment_dtype).cpu(),
             rtol=2e-6,
             atol=2e-6,
         )
@@ -862,3 +874,51 @@ def test_builder_preserves_all_stub_pipeline_optimizer(monkeypatch, stub_flags):
     else:
         with pytest.raises(RuntimeError, match="managed distributed optimizer"):
             build()
+
+
+@pytest.mark.parametrize("fp32_size", [2, 4])
+def test_mixed_adamw_checkpoint_matches_final_shard_order(fp32_size):
+    # Buffer order is BF16 first, but the optimizer groups FP32 shards first.
+    low = torch.nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))
+    high = torch.nn.Parameter(torch.zeros(fp32_size))
+    low_shard, high_shard = low.detach(), high.detach()
+    leaf = SimpleNamespace(
+        optimizer=SimpleNamespace(param_groups=[{"params": [high_shard, low_shard]}]),
+        model_param_group_index_map={low: (0, 0), high: (0, 1)},
+        model_fp32_groups=[[high]],
+        model_float16_groups=[[low]],
+        shard_fp32_groups=[[high_shard]],
+        shard_float16_groups=[[low_shard]],
+    )
+    _align_staged_param_indices(leaf)
+    assert leaf.model_param_group_index_map == {low: (0, 1), high: (0, 0)}
+
+
+def test_staged_adamw_preserves_fp32_view_shard(monkeypatch):
+    """MCore slices FP32 parameters without detach and writes grads on that view."""
+    import megatron.core.optimizer as mcore_optimizer
+
+    from areal.engine.megatron_utils import gpu_staged_optimizer as staged_module
+
+    param = torch.nn.Parameter(torch.arange(4, dtype=torch.float32))
+
+    def build(config, model):
+        shard = param.view(-1)[1:3]
+        inner = SimpleNamespace(param_groups=[{"params": [shard]}], state={})
+        return SimpleNamespace(optimizer=inner, shard_fp32_groups=[[shard]])
+
+    monkeypatch.setattr(mcore_optimizer, "get_megatron_optimizer", build)
+    monkeypatch.setattr(staged_module, "bind_gpu_staged_adamw", lambda _: 1)
+    with torch.enable_grad():
+        wrapper = get_megatron_optimizer_with_gpu_staged_adamw(
+            _compatible_mcore_config(), [object()], _tiny_config()
+        )
+        assert torch.is_grad_enabled()
+        param.sum().backward()
+    shard = wrapper.shard_fp32_groups[0][0]
+    assert shard.is_leaf
+    shard.decoupled_grad = param.grad[1:3]
+    owned = wrapper.optimizer.param_groups[0]["params"][0]
+    assert owned is shard
+    assert owned.data_ptr() == param[1:].data_ptr()
+    torch.testing.assert_close(owned.decoupled_grad, torch.ones(2), rtol=0, atol=0)
